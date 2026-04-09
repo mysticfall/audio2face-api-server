@@ -1,0 +1,216 @@
+# Audio2Face Docker API Server
+
+This server exposes NVIDIA Audio2Face blendshape inference over HTTP so a client can request ARKit-compatible frames without linking native CUDA/TensorRT libraries directly.
+
+## API
+
+Base URL (default): `http://localhost:8765`
+
+- `GET /health`
+  - Success response (`200`): `{"status":"ok"}`
+
+- `POST /blendshapes`
+  - Request body must be raw PCM bytes, not JSON and not a WAV container.
+  - Format: `float32`, mono, `16 kHz`, little-endian.
+  - `Content-Length` must be divisible by 4.
+  - Recommended header: `Content-Type: application/octet-stream`
+  - Optional query parameters for per-request runtime control:
+    - `model`: model id under `A2F_MODELS_ROOT` (for example `mark`, `claire`, `james`, `v3`)
+    - `mode`: `regression` (default) or `diffusion`
+    - `execution`: `skin` (default), `all`, or comma list of `skin,tongue,jaw,eyes`
+    - `fps`: output FPS for regression mode (default `60`)
+    - `input_strength`: audio input strength scalar (default `1.0`)
+    - `use_gpu_solver`: `true` or `false` (default `false`)
+    - `identity_index`: diffusion identity index (default `0`)
+    - `constant_noise`: diffusion flag (default `false`)
+    - `emotion`: comma-separated explicit-emotion float vector override (for example `0,0,0.3,0,...`)
+    - `emotion_blend`: blend factor between model default emotion and `emotion` (`0..1`, default `1`)
+  - Success response (`200`) shape:
+
+```json
+{
+  "fps": 60.0,
+  "blendshape_names": ["browDownLeft", "browDownRight", "..."],
+  "frames": [
+    [0.0, 0.01, 0.0, "..."],
+    [0.0, 0.02, 0.0, "..."]
+  ]
+}
+```
+
+Response field details:
+- `fps` (`number`): output frame rate (currently 60).
+- `blendshape_names` (`string[]`): names from the model solver in exact weight order.
+- `frames` (`number[][]`): one array per output frame.
+- `frames[i].Length == blendshape_names.Length` for every frame.
+- `jaw_frames` (`(number[]|null)[]`, optional): per-frame jaw output when `execution` includes `jaw`.
+- `eye_rotation_frames` (`(number[]|null)[]`, optional): per-frame eye rotation output when `execution` includes `eyes`.
+
+Notes on emotions:
+- If `emotion` is provided, its length must exactly match the model emotion tensor size.
+- `emotion` format is CSV floats with no brackets and no empty items (example: `0,0,0,0,0,0,0,0,1,0`).
+- Final emotion tensor is `default_emotion * (1 - emotion_blend) + emotion * emotion_blend`.
+- When `emotion` is omitted, model default emotion is used.
+
+Model/mode compatibility:
+- `mark`, `claire`, `james` -> use `mode=regression`
+- `v3` -> use `mode=diffusion`
+- The server now validates mismatches and returns `400` with a descriptive error.
+
+Common error responses:
+- `400`: bad request (for example empty body or body size not divisible by 4).
+- `404`: unknown route.
+- `500`: inference/runtime error.
+
+The server includes CORS headers:
+- `Access-Control-Allow-Origin: *`
+- `Access-Control-Allow-Headers: content-type`
+- `Access-Control-Allow-Methods: POST, GET, OPTIONS`
+
+## Build Docker Image
+
+From repository root:
+
+```bash
+export HF_TOKEN=<your_huggingface_token>
+export DOCKER_BUILDKIT=1
+
+docker build --secret id=hf_token,env=HF_TOKEN .
+```
+
+Prerequisites for `HF_TOKEN`:
+- Token must belong to a Hugging Face account that has accepted access for gated models (notably `nvidia/Audio2Emotion-v2.2`).
+- Token needs read permission for public gated repos.
+
+The builder stage does all of the following inside Docker:
+- Clones `https://github.com/NVIDIA/Audio2Face-3D-SDK`
+- Builds the SDK (`libaudio2x.so`) from source
+- Creates an isolated Python 3.10 environment for SDK scripts
+- Downloads models from Hugging Face using a BuildKit secret (`hf_token`)
+- Builds `audio2face-api-server`
+
+TensorRT engine conversion (`network.onnx` -> `network.trt`) is done at container startup, not at image build time. This is required because `trtexec` needs an actual NVIDIA driver/device, which standard Docker build steps do not expose.
+
+No host CUDA/TensorRT runtime libraries or host-built SDK binaries are used.
+
+## Build performance tips
+
+- The Dockerfile is split so SDK/model generation runs before your local API-server overlay; when only `audio2face-api-server` changes, Docker reuses the heavy SDK/model layers.
+- BuildKit cache mounts are enabled for apt, pip, uv, and Hugging Face caches.
+- Avoid `--no-cache` unless debugging.
+
+For persistent local cache across builder instances (optional):
+
+```bash
+export DOCKER_BUILDKIT=1
+docker buildx build --load \
+  --secret id=hf_token,env=HF_TOKEN \
+  --cache-from type=local,src=.buildx-cache \
+  --cache-to type=local,dest=.buildx-cache-new,mode=max \
+  -f audio2face-api-server/Dockerfile \
+  -t audio2face-api .
+rm -rf .buildx-cache && mv .buildx-cache-new .buildx-cache
+```
+
+## Run Docker Container
+
+```bash
+docker run --rm --gpus all -p 8765:8765 \
+  audio2face-api
+```
+
+On first start, the container generates model engines (`network.trt`) using the GPU and then starts the API server.
+
+By default, all bundled models are prepared at startup (`mark,claire,james,v3`). You can override this list if you want faster startup or lower first-run GPU work:
+
+```bash
+docker run --rm --gpus all -p 8765:8765 \
+  -e A2F_PREPARE_MODELS=mark,claire,james,v3 \
+  audio2face-api
+```
+
+To reuse the generated engine across container recreations, mount a named volume:
+
+```bash
+docker volume create a2f-model-cache
+docker run --rm --gpus all -p 8765:8765 \
+  -v a2f-model-cache:/app/models \
+  audio2face-api
+```
+
+## Quick Test
+
+```bash
+curl http://localhost:8765/health
+```
+
+For `POST /blendshapes`, send binary float32 PCM bytes (not WAV container bytes).
+
+Example (`bash`): create 1 second of silence (16k float32 mono) and post it.
+
+```bash
+python3 - <<'PY'
+import struct
+samples = [0.0] * 16000
+with open("/tmp/a2f_1s_f32le.raw", "wb") as f:
+    f.write(struct.pack("<" + "f" * len(samples), *samples))
+PY
+
+curl -X POST "http://localhost:8765/blendshapes" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @/tmp/a2f_1s_f32le.raw
+```
+
+Select a different prepared model per request:
+
+```bash
+curl -X POST "http://localhost:8765/blendshapes?model=claire" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @/tmp/a2f_1s_f32le.raw
+```
+
+Use diffusion mode (requires a diffusion-capable model):
+
+```bash
+curl -X POST "http://localhost:8765/blendshapes?model=v3&mode=diffusion&identity_index=0&constant_noise=false" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @/tmp/a2f_1s_f32le.raw
+```
+
+Override emotion explicitly (example only; value count must match model expectation):
+
+```bash
+curl -X POST "http://localhost:8765/blendshapes?emotion=0,0,0,0,0,0,0,0,1,0&emotion_blend=0.7" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @/tmp/a2f_1s_f32le.raw
+```
+
+Minimal Godot C# request body packing example:
+
+```csharp
+using System;
+using System.Buffers.Binary;
+
+static byte[] ToF32LeBytes(float[] pcm)
+{
+    var bytes = new byte[pcm.Length * 4];
+    for (int i = 0; i < pcm.Length; i++)
+    {
+        var bits = BitConverter.SingleToUInt32Bits(pcm[i]);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4, 4), bits);
+    }
+    return bytes;
+}
+```
+
+## Optional config.json override
+
+If you want to override only `config.json` from the host, mount a single file and set `A2F_OVERRIDE_CONFIG_JSON_PATH`:
+
+```bash
+docker run --rm --gpus all \
+  -p 8765:8765 \
+  -v "$(pwd)/config.json:/overrides/config.json:ro" \
+  -e A2F_OVERRIDE_CONFIG_JSON_PATH=/overrides/config.json \
+  audio2face-api
+```
