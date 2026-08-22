@@ -46,6 +46,21 @@ Response field details:
 - `jaw_frames` (`(number[]|null)[]`, optional): per-frame jaw output when `execution` includes `jaw`.
 - `eye_rotation_frames` (`(number[]|null)[]`, optional): per-frame eye rotation output when `execution` includes `eyes`.
 
+- `POST /blendshapes/stream`
+  - Accepts the same complete raw float32 mono 16 kHz PCM upload and regression query parameters as `/blendshapes`.
+  - Supports `mode=regression` only. Requests for diffusion return `400`.
+  - Returns `application/x-ndjson` using HTTP chunked transfer encoding. Each line is one JSON object, in this order:
+
+```json
+{"type":"metadata","fps":60.0,"blendshape_names":["browDownLeft","..."]}
+{"type":"frame","index":0,"timestamp":0,"weights":[0.0,0.01],"jaw":[...],"eye_rotation":[...]}
+{"type":"frame","index":1,"timestamp":267,"weights":[0.0,0.02]}
+{"type":"complete","frame_count":2}
+```
+
+  - `metadata` is sent once before computation. `frame` records are sent in increasing `index` order as each frame completes. `timestamp` is the audio sample index at 16 kHz. `jaw` and `eye_rotation` are included only when produced by the selected execution option.
+  - The request body is still fully uploaded before inference begins. Streaming reduces output buffering and delivers frames as they are computed; it does not support live audio input.
+
 Notes on emotions:
 - If `emotion` is provided, its length must exactly match the model emotion tensor size.
 - `emotion` format is CSV floats with no brackets and no empty items (example: `0,0,0,0,0,0,0,0,1,0`).
@@ -165,6 +180,14 @@ Select a different prepared model per request:
 
 ```bash
 curl -X POST "http://localhost:8765/blendshapes?model=claire" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @/tmp/a2f_1s_f32le.raw
+```
+
+Stream regression frames as NDJSON. `--no-buffer -N` makes curl print each record immediately:
+
+```bash
+curl --no-buffer -N -X POST "http://localhost:8765/blendshapes/stream?model=mark&mode=regression" \
   -H "Content-Type: application/octet-stream" \
   --data-binary @/tmp/a2f_1s_f32le.raw
 ```

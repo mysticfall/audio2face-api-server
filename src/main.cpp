@@ -1,8 +1,10 @@
 #include "audio2face/audio2face.h"
+#include "audio2x/cuda_stream.h"
 #include "audio2x/cuda_utils.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -217,6 +219,140 @@ struct GeometryCollector {
         }
         collector->byTimestamp[timestamp] = std::move(frame);
         collector->orderedFrames.push_back(collector->byTimestamp[timestamp]);
+        return true;
+    }
+};
+
+struct StreamingFrameCollector {
+    struct FrameData {
+        std::int64_t timestamp{0};
+        std::vector<float> weights;
+        std::optional<std::vector<float>> jaw;
+        std::optional<std::vector<float>> eyes;
+    };
+
+    std::mutex mutex;
+    std::optional<FrameData> blendshapeFrame;
+    std::unordered_map<std::int64_t, GeometryCollector::FrameData> geometryFrames;
+    std::error_code callbackError;
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mutex);
+        blendshapeFrame.reset();
+        geometryFrames.clear();
+        callbackError.clear();
+    }
+
+    std::optional<FrameData> TakeFrame() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!blendshapeFrame.has_value()) {
+            return std::nullopt;
+        }
+
+        FrameData frame = std::move(blendshapeFrame.value());
+        const auto geometry = geometryFrames.find(frame.timestamp);
+        if (geometry != geometryFrames.end()) {
+            frame.jaw = std::move(geometry->second.jaw);
+            frame.eyes = std::move(geometry->second.eyes);
+        }
+        return frame;
+    }
+
+    static void HostCallback(
+        void* userdata,
+        const nva2f::IBlendshapeInteractiveExecutor::HostResults& results,
+        std::error_code errorCode
+    ) {
+        auto* collector = static_cast<StreamingFrameCollector*>(userdata);
+        std::lock_guard<std::mutex> lock(collector->mutex);
+        if (errorCode) {
+            if (!collector->callbackError) {
+                collector->callbackError = errorCode;
+            }
+            return;
+        }
+
+        const nva2x::HostTensorFloatConstView weights = results.weights;
+        collector->blendshapeFrame = FrameData{
+            static_cast<std::int64_t>(results.timeStampCurrentFrame),
+            std::vector<float>(weights.Data(), weights.Data() + weights.Size()),
+            std::nullopt,
+            std::nullopt,
+        };
+    }
+
+    static bool DeviceCallback(
+        void* userdata,
+        const nva2f::IBlendshapeInteractiveExecutor::DeviceResults& results
+    ) {
+        auto* collector = static_cast<StreamingFrameCollector*>(userdata);
+        std::vector<float> weights(results.weights.Size());
+        const std::error_code copyError = nva2x::CopyDeviceToHost(
+            nva2x::HostTensorFloatView{weights.data(), weights.size()},
+            results.weights,
+            results.cudaStream
+        );
+
+        std::lock_guard<std::mutex> lock(collector->mutex);
+        if (copyError) {
+            if (!collector->callbackError) {
+                collector->callbackError = copyError;
+            }
+            return false;
+        }
+
+        collector->blendshapeFrame = FrameData{
+            static_cast<std::int64_t>(results.timeStampCurrentFrame),
+            std::move(weights),
+            std::nullopt,
+            std::nullopt,
+        };
+        return true;
+    }
+
+    static bool GeometryCallback(
+        void* userdata,
+        const nva2f::IGeometryInteractiveExecutor::Results& results
+    ) {
+        auto* collector = static_cast<StreamingFrameCollector*>(userdata);
+        GeometryCollector::FrameData frame;
+
+        if (results.jawTransform.Size() > 0) {
+            std::vector<float> jaw(results.jawTransform.Size());
+            const std::error_code copyError = nva2x::CopyDeviceToHost(
+                nva2x::HostTensorFloatView{jaw.data(), jaw.size()},
+                results.jawTransform,
+                results.jawCudaStream
+            );
+            if (copyError) {
+                std::lock_guard<std::mutex> lock(collector->mutex);
+                if (!collector->callbackError) {
+                    collector->callbackError = copyError;
+                }
+                return false;
+            }
+            frame.jaw = std::move(jaw);
+        }
+
+        if (results.eyesRotation.Size() > 0) {
+            std::vector<float> eyes(results.eyesRotation.Size());
+            const std::error_code copyError = nva2x::CopyDeviceToHost(
+                nva2x::HostTensorFloatView{eyes.data(), eyes.size()},
+                results.eyesRotation,
+                results.eyesCudaStream
+            );
+            if (copyError) {
+                std::lock_guard<std::mutex> lock(collector->mutex);
+                if (!collector->callbackError) {
+                    collector->callbackError = copyError;
+                }
+                return false;
+            }
+            frame.eyes = std::move(eyes);
+        }
+
+        std::lock_guard<std::mutex> lock(collector->mutex);
+        collector->geometryFrames[static_cast<std::int64_t>(results.timeStampCurrentFrame)] = std::move(frame);
         return true;
     }
 };
@@ -699,7 +835,7 @@ std::string JsonEscape(std::string_view value) {
 bool SendAll(int fd, const std::string& data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
-        const ssize_t written = send(fd, data.data() + sent, data.size() - sent, 0);
+        const ssize_t written = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
         if (written <= 0) {
             return false;
         }
@@ -729,6 +865,30 @@ void SendJsonResponse(
     if (!ok) {
         std::cerr << "Failed to send HTTP response" << std::endl;
     }
+}
+
+bool SendNdjsonHeaders(int fd) {
+    static constexpr std::string_view kHeaders =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/x-ndjson\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: content-type\r\n"
+        "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
+        "\r\n";
+    return SendAll(fd, std::string(kHeaders));
+}
+
+bool SendNdjsonRecord(int fd, const std::string& record) {
+    std::ostringstream chunk;
+    chunk << std::hex << record.size() + 1 << "\r\n";
+    chunk << record << '\n' << "\r\n";
+    return SendAll(fd, chunk.str());
+}
+
+bool FinishNdjsonResponse(int fd) {
+    return SendAll(fd, "0\r\n\r\n");
 }
 
 bool ParseHttpRequest(int fd, HttpRequest& request, std::string& errorMessage) {
@@ -897,6 +1057,37 @@ std::vector<std::string> BuildBlendshapeNamesFromExecutor(const nva2f::IBlendsha
     }
 
     return names;
+}
+
+void AppendSolverPoseNames(
+    std::vector<std::string>& names,
+    const nva2f::BlendshapeSolveExecutorCreationParameters::BlendshapeParams* params
+) {
+    if (params == nullptr) {
+        return;
+    }
+
+    const auto& data = params->data;
+    names.reserve(names.size() + data.poseNamesSize);
+    for (std::size_t poseIndex = 0; poseIndex < data.poseNamesSize; ++poseIndex) {
+        const char* poseName = data.poseNames == nullptr ? nullptr : data.poseNames[poseIndex];
+        if (poseName != nullptr && poseName[0] != '\0') {
+            names.emplace_back(poseName);
+            continue;
+        }
+        names.emplace_back("blendshape_" + std::to_string(names.size()));
+    }
+}
+
+std::vector<std::string> BuildBlendshapeNamesFromParameters(
+    const nva2f::BlendshapeSolveExecutorCreationParameters& params,
+    std::size_t weightCount
+) {
+    std::vector<std::string> names;
+    names.reserve(weightCount);
+    AppendSolverPoseNames(names, params.initializationSkinParams);
+    AppendSolverPoseNames(names, params.initializationTongueParams);
+    return names.size() == weightCount ? names : BuildBlendshapeNamesFallback(weightCount);
 }
 
 std::vector<float> BuildEmotionTensor(
@@ -1163,6 +1354,228 @@ InferenceOutput RunInference(
     return RunExecutor(*bundle, geometryInfo->GetNetworkInfo().GetDefaultEmotion(), pcm, options);
 }
 
+void AppendJsonFloatArray(std::ostringstream& json, const std::vector<float>& values) {
+    json << '[';
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i > 0) {
+            json << ',';
+        }
+        json << (std::isfinite(values[i]) ? values[i] : 0.0F);
+    }
+    json << ']';
+}
+
+std::string BuildStreamingMetadataJson(float fps, const std::vector<std::string>& blendshapeNames) {
+    std::ostringstream json;
+    json << std::fixed << std::setprecision(6);
+    json << "{\"type\":\"metadata\",\"fps\":" << fps << ",\"blendshape_names\":[";
+    for (std::size_t i = 0; i < blendshapeNames.size(); ++i) {
+        if (i > 0) {
+            json << ',';
+        }
+        json << '"' << JsonEscape(blendshapeNames[i]) << '"';
+    }
+    json << "]}";
+    return json.str();
+}
+
+std::string BuildStreamingFrameJson(
+    std::size_t index,
+    const StreamingFrameCollector::FrameData& frame
+) {
+    std::ostringstream json;
+    json << std::fixed << std::setprecision(6);
+    json << "{\"type\":\"frame\",\"index\":" << index
+         << ",\"timestamp\":" << frame.timestamp << ",\"weights\":";
+    AppendJsonFloatArray(json, frame.weights);
+    if (frame.jaw.has_value()) {
+        json << ",\"jaw\":";
+        AppendJsonFloatArray(json, frame.jaw.value());
+    }
+    if (frame.eyes.has_value()) {
+        json << ",\"eye_rotation\":";
+        AppendJsonFloatArray(json, frame.eyes.value());
+    }
+    json << '}';
+    return json.str();
+}
+
+void RunStreamingRegressionInference(
+    int clientFd,
+    const std::vector<float>& pcm,
+    const InferenceOptions& options,
+    bool& responseStarted
+) {
+    SdkPtr<nva2f::IRegressionModel::IGeometryModelInfo> geometryInfo(
+        nva2f::ReadRegressionModelInfo(options.modelJsonPath.c_str())
+    );
+    if (!geometryInfo) {
+        throw std::runtime_error("ReadRegressionModelInfo failed for model path: " + options.modelJsonPath);
+    }
+
+    SdkPtr<nva2f::IRegressionModel::IBlendshapeSolveModelInfo> blendshapeInfo(
+        nva2f::ReadRegressionBlendshapeSolveModelInfo(options.modelJsonPath.c_str())
+    );
+    if (!blendshapeInfo) {
+        throw std::runtime_error(
+            "ReadRegressionBlendshapeSolveModelInfo failed for model path: " + options.modelJsonPath
+        );
+    }
+
+    SdkPtr<nva2x::ICudaStream> cudaStream(nva2x::CreateCudaStream());
+    SdkPtr<nva2x::IAudioAccumulator> audioAccumulator(nva2x::CreateAudioAccumulator(16000, 0));
+    const std::size_t emotionSize = geometryInfo->GetNetworkInfo().GetEmotionsCount();
+    SdkPtr<nva2x::IEmotionAccumulator> emotionAccumulator(
+        nva2x::CreateEmotionAccumulator(emotionSize, 300, 0)
+    );
+    if (!cudaStream || !audioAccumulator || !emotionAccumulator) {
+        throw std::runtime_error("Failed to create streaming inference resources");
+    }
+
+    const nva2x::IAudioAccumulator* audioAccumulatorPtr = audioAccumulator.get();
+    const nva2x::IEmotionAccumulator* emotionAccumulatorPtr = emotionAccumulator.get();
+    nva2f::GeometryExecutorCreationParameters geometryParams{};
+    geometryParams.cudaStream = cudaStream->Data();
+    geometryParams.nbTracks = 1;
+    geometryParams.sharedAudioAccumulators = &audioAccumulatorPtr;
+    geometryParams.sharedEmotionAccumulators = &emotionAccumulatorPtr;
+
+    // The SDK interactive regression implementation always executes every
+    // post-processing animator, even when an execution option omits one.
+    const auto regressionParams = geometryInfo->GetExecutorCreationParameters(
+        nva2f::IGeometryExecutor::ExecutionOption::All,
+        options.frameRateNumerator,
+        options.frameRateDenominator
+    );
+    SdkPtr<nva2f::IGeometryInteractiveExecutor> geometryExecutor(
+        nva2f::CreateRegressionGeometryInteractiveExecutor(geometryParams, regressionParams, 0)
+    );
+    if (!geometryExecutor) {
+        throw std::runtime_error("Failed to create regression interactive geometry executor");
+    }
+
+    const auto blendshapeParams = blendshapeInfo->GetExecutorCreationParameters(options.executionOption);
+    SdkPtr<nva2f::IBlendshapeInteractiveExecutor> executor;
+    if (options.useGpuSolver) {
+        nva2f::DeviceBlendshapeSolveExecutorCreationParameters params{};
+        params.initializationSkinParams = blendshapeParams.initializationSkinParams;
+        params.initializationTongueParams = blendshapeParams.initializationTongueParams;
+        executor.reset(nva2f::CreateDeviceBlendshapeSolveInteractiveExecutor(geometryExecutor.release(), params));
+    } else {
+        nva2f::HostBlendshapeSolveExecutorCreationParameters params{};
+        params.initializationSkinParams = blendshapeParams.initializationSkinParams;
+        params.initializationTongueParams = blendshapeParams.initializationTongueParams;
+        executor.reset(nva2f::CreateHostBlendshapeSolveInteractiveExecutor(geometryExecutor.release(), params));
+    }
+    if (!executor) {
+        throw std::runtime_error("Failed to create interactive blendshape executor");
+    }
+
+    if (std::abs(options.inputStrength - 1.0f) > 1e-6f) {
+        Check(
+            nva2f::SetInteractiveExecutorInputStrength(*executor, options.inputStrength),
+            "Failed to set interactive executor input strength"
+        );
+    }
+
+    nva2f::AnimatorEyesParams eyesParams{};
+    if (HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Eyes)
+        && !nva2f::GetInteractiveExecutorEyesParameters(*executor, eyesParams)) {
+        eyesParams.saccadeStrength = 0.0f;
+        const std::error_code error = nva2f::SetInteractiveExecutorEyesParameters(*executor, eyesParams);
+        if (error) {
+            std::cerr << "Warning: failed to disable saccade on interactive eyes animator" << std::endl;
+        }
+    }
+
+    const std::vector<float> emotion = BuildEmotionTensor(
+        geometryInfo->GetNetworkInfo().GetDefaultEmotion(), options
+    );
+    Check(
+        emotionAccumulator->Accumulate(
+            0,
+            nva2x::HostTensorFloatConstView{emotion.data(), emotion.size()},
+            cudaStream->Data()
+        ),
+        "Failed to accumulate emotion"
+    );
+    Check(emotionAccumulator->Close(), "Failed to close emotion accumulator");
+    Check(
+        audioAccumulator->Accumulate(
+            nva2x::HostTensorFloatConstView{pcm.data(), pcm.size()}, cudaStream->Data()
+        ),
+        "Failed to accumulate audio"
+    );
+    Check(audioAccumulator->Close(), "Failed to close audio accumulator");
+
+    StreamingFrameCollector collector;
+    Check(
+        nva2f::SetInteractiveExecutorGeometryResultsCallback(
+            *executor, &StreamingFrameCollector::GeometryCallback, &collector
+        ),
+        "Failed to set interactive geometry callback"
+    );
+    if (executor->GetResultType() == nva2f::IBlendshapeInteractiveExecutor::ResultsType::HOST) {
+        Check(
+            executor->SetResultsCallback(&StreamingFrameCollector::HostCallback, &collector),
+            "Failed to set interactive host blendshape callback"
+        );
+    } else if (executor->GetResultType() == nva2f::IBlendshapeInteractiveExecutor::ResultsType::DEVICE) {
+        Check(
+            executor->SetResultsCallback(&StreamingFrameCollector::DeviceCallback, &collector),
+            "Failed to set interactive device blendshape callback"
+        );
+    } else {
+        throw std::runtime_error("Unsupported interactive blendshape executor results type");
+    }
+
+    std::size_t frameRateNumerator = 0;
+    std::size_t frameRateDenominator = 1;
+    executor->GetFrameRate(frameRateNumerator, frameRateDenominator);
+    const float fps = frameRateDenominator == 0
+        ? 0.0f
+        : static_cast<float>(frameRateNumerator) / static_cast<float>(frameRateDenominator);
+    const std::vector<std::string> blendshapeNames =
+        BuildBlendshapeNamesFromParameters(blendshapeParams, executor->GetWeightCount());
+
+    responseStarted = true;
+    if (!SendNdjsonHeaders(clientFd)
+        || !SendNdjsonRecord(clientFd, BuildStreamingMetadataJson(fps, blendshapeNames))) {
+        return;
+    }
+
+    const std::size_t frameCount = executor->GetTotalNbFrames();
+    for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
+        collector.Reset();
+        Check(executor->ComputeFrame(frameIndex), "Interactive executor ComputeFrame failed");
+        if (collector.callbackError) {
+            ThrowOnError(collector.callbackError, "Interactive executor callback reported failure");
+        }
+
+        auto frame = collector.TakeFrame();
+        if (!frame.has_value()) {
+            throw std::runtime_error(
+                "Interactive executor did not produce a blendshape frame for index " + std::to_string(frameIndex)
+            );
+        }
+        if (!HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Jaw)) {
+            frame->jaw.reset();
+        }
+        if (!HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Eyes)) {
+            frame->eyes.reset();
+        }
+        if (!SendNdjsonRecord(clientFd, BuildStreamingFrameJson(frameIndex, frame.value()))) {
+            return;
+        }
+    }
+
+    const std::string complete =
+        std::string("{\"type\":\"complete\",\"frame_count\":") + std::to_string(frameCount) + "}";
+    if (SendNdjsonRecord(clientFd, complete)) {
+        (void)FinishNdjsonResponse(clientFd);
+    }
+}
+
 std::string BuildInferenceJson(const InferenceOutput& result) {
     std::ostringstream json;
     json << std::fixed << std::setprecision(6);
@@ -1250,6 +1663,81 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
 
     if (request.method == "GET" && request.path == "/health") {
         SendJsonResponse(clientFd, 200, "OK", "{\"status\":\"ok\"}");
+        return;
+    }
+
+    if (request.method == "POST" && request.path == "/blendshapes/stream") {
+        if (request.body.empty()) {
+            SendJsonResponse(
+                clientFd,
+                400,
+                "Bad Request",
+                "{\"error\":\"Request body is empty\"}"
+            );
+            return;
+        }
+        if ((request.body.size() % sizeof(float)) != 0U) {
+            SendJsonResponse(
+                clientFd,
+                400,
+                "Bad Request",
+                "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}"
+            );
+            return;
+        }
+
+        InferenceOptions options{};
+        std::string optionError;
+        if (!BuildInferenceOptionsFromRequest(request, options, optionError)) {
+            const std::string body =
+                std::string("{\"error\":\"") + JsonEscape(optionError) + "\"}";
+            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            return;
+        }
+
+        if (options.mode != InferenceMode::Regression) {
+            SendJsonResponse(
+                clientFd,
+                400,
+                "Bad Request",
+                "{\"error\":\"Streaming supports regression mode only\"}"
+            );
+            return;
+        }
+
+        if (access(options.modelJsonPath.c_str(), R_OK) != 0) {
+            const std::string body =
+                std::string("{\"error\":\"Model config not found: ") +
+                JsonEscape(options.modelJsonPath) + "\"}";
+            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            return;
+        }
+
+        std::string modeValidationError;
+        if (!ValidateModeForModel(options, modeValidationError)) {
+            const std::string body =
+                std::string("{\"error\":\"") + JsonEscape(modeValidationError) + "\"}";
+            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            return;
+        }
+
+        std::vector<float> pcm(request.body.size() / sizeof(float));
+        std::memcpy(pcm.data(), request.body.data(), request.body.size());
+
+        bool responseStarted = false;
+        try {
+            RunStreamingRegressionInference(clientFd, pcm, options, responseStarted);
+        } catch (const std::exception& ex) {
+            std::cerr << "Streaming inference failed for path='" << request.path
+                      << "' query='" << request.query
+                      << "' model='" << options.modelJsonPath
+                      << "': " << ex.what() << std::endl;
+            if (!responseStarted) {
+                const std::string body =
+                    std::string("{\"error\":\"") + JsonEscape(ex.what()) + "\"}";
+                SendJsonResponse(clientFd, 500, "Internal Server Error", body);
+            }
+        }
         return;
     }
 
@@ -1366,6 +1854,11 @@ int main() {
             if (clientFd.fd < 0) {
                 std::cerr << "accept() failed: " << std::strerror(errno) << std::endl;
                 continue;
+            }
+
+            int disableNagle = 1;
+            if (setsockopt(clientFd.fd, IPPROTO_TCP, TCP_NODELAY, &disableNagle, sizeof(disableNagle)) < 0) {
+                std::cerr << "setsockopt(TCP_NODELAY) failed: " << std::strerror(errno) << std::endl;
             }
 
             HttpRequest request;
