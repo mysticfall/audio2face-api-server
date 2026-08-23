@@ -1,6 +1,7 @@
 #include "audio2face/audio2face.h"
 #include "audio2x/cuda_stream.h"
 #include "audio2x/cuda_utils.h"
+#include "transport.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -14,6 +15,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +40,8 @@ namespace {
 
 constexpr int kPort = 8765;
 constexpr std::size_t kMaxHeaderBytes = 64 * 1024;
-constexpr std::size_t kRecvChunkBytes = 8192;
+constexpr auto kRequestIoTimeout = std::chrono::seconds(30);
+constexpr auto kResponseIoTimeout = std::chrono::seconds(15);
 
 constexpr std::array<std::string_view, 52> kArkit52Names = {
     "browDownLeft", "browDownRight", "browInnerUp", "browOuterUpLeft", "browOuterUpRight",
@@ -54,12 +57,7 @@ constexpr std::array<std::string_view, 52> kArkit52Names = {
     "tongueOut"
 };
 
-struct HttpRequest {
-    std::string method;
-    std::string path;
-    std::string query;
-    std::string body;
-};
+using HttpRequest = transport::HttpRequest;
 
 struct SdkDestroyer {
     template <typename T>
@@ -832,23 +830,45 @@ std::string JsonEscape(std::string_view value) {
     return output;
 }
 
-bool SendAll(int fd, const std::string& data) {
-    std::size_t sent = 0;
-    while (sent < data.size()) {
-        const ssize_t written = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-        if (written <= 0) {
-            return false;
-        }
-        sent += static_cast<std::size_t>(written);
+std::string_view IoStatusName(transport::IoStatus status) {
+    switch (status) {
+        case transport::IoStatus::Ok: return "ok";
+        case transport::IoStatus::TimedOut: return "timed-out";
+        case transport::IoStatus::PeerClosed: return "peer-closed";
+        case transport::IoStatus::Error: return "error";
     }
-    return true;
+    return "unknown";
+}
+
+void LogStage(std::uint64_t requestId, std::string_view stage, std::string_view detail = {}) {
+    std::cout << "request=" << requestId << " stage=" << stage;
+    if (!detail.empty()) {
+        std::cout << " " << detail;
+    }
+    std::cout << std::endl;
+}
+
+bool SendAll(int fd, std::string_view data, std::uint64_t requestId) {
+    LogStage(requestId, "send-begin", "bytes=" + std::to_string(data.size()));
+    const transport::IoResult result = transport::SendAll(fd, data, kResponseIoTimeout);
+    if (result.Succeeded()) {
+        return true;
+    }
+
+    std::cerr << "request=" << requestId << " stage=send-end result=" << IoStatusName(result.status)
+              << " errno=" << result.errorNumber << std::endl;
+    if (result.status == transport::IoStatus::PeerClosed) {
+        LogStage(requestId, "client-disconnected");
+    }
+    return false;
 }
 
 void SendJsonResponse(
     int fd,
     int statusCode,
     std::string_view statusText,
-    const std::string& body
+    const std::string& body,
+    std::uint64_t requestId
 ) {
     std::ostringstream response;
     response << "HTTP/1.1 " << statusCode << " " << statusText << "\r\n";
@@ -861,13 +881,10 @@ void SendJsonResponse(
     response << "\r\n";
     response << body;
     const std::string text = response.str();
-    const bool ok = SendAll(fd, text);
-    if (!ok) {
-        std::cerr << "Failed to send HTTP response" << std::endl;
-    }
+    (void)SendAll(fd, text, requestId);
 }
 
-bool SendNdjsonHeaders(int fd) {
+bool SendNdjsonHeaders(int fd, std::uint64_t requestId) {
     static constexpr std::string_view kHeaders =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/x-ndjson\r\n"
@@ -877,117 +894,20 @@ bool SendNdjsonHeaders(int fd) {
         "Access-Control-Allow-Headers: content-type\r\n"
         "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
         "\r\n";
-    return SendAll(fd, std::string(kHeaders));
+    return SendAll(fd, kHeaders, requestId);
 }
 
-bool SendNdjsonRecord(int fd, const std::string& record) {
+bool SendNdjsonRecord(int fd, const std::string& record, std::uint64_t requestId) {
     std::ostringstream chunk;
     chunk << std::hex << record.size() + 1 << "\r\n";
     chunk << record << '\n' << "\r\n";
-    return SendAll(fd, chunk.str());
+    return SendAll(fd, chunk.str(), requestId);
 }
 
-bool FinishNdjsonResponse(int fd) {
-    return SendAll(fd, "0\r\n\r\n");
+bool FinishNdjsonResponse(int fd, std::uint64_t requestId) {
+    return SendAll(fd, "0\r\n\r\n", requestId);
 }
 
-bool ParseHttpRequest(int fd, HttpRequest& request, std::string& errorMessage) {
-    std::string raw;
-    raw.reserve(4096);
-    std::array<char, kRecvChunkBytes> buffer{};
-
-    std::size_t headerEnd = std::string::npos;
-    while (headerEnd == std::string::npos) {
-        if (raw.size() > kMaxHeaderBytes) {
-            errorMessage = "Request headers are too large";
-            return false;
-        }
-
-        const ssize_t received = recv(fd, buffer.data(), buffer.size(), 0);
-        if (received == 0) {
-            errorMessage = "Connection closed while reading headers";
-            return false;
-        }
-        if (received < 0) {
-            errorMessage = std::string("recv() failed: ") + std::strerror(errno);
-            return false;
-        }
-
-        raw.append(buffer.data(), static_cast<std::size_t>(received));
-        headerEnd = raw.find("\r\n\r\n");
-    }
-
-    const std::string headers = raw.substr(0, headerEnd);
-    request.body = raw.substr(headerEnd + 4);
-
-    std::istringstream headerStream(headers);
-    std::string requestLine;
-    if (!std::getline(headerStream, requestLine)) {
-        errorMessage = "Missing request line";
-        return false;
-    }
-    requestLine = Trim(requestLine);
-
-    std::istringstream requestLineStream(requestLine);
-    if (!(requestLineStream >> request.method >> request.path)) {
-        errorMessage = "Malformed request line";
-        return false;
-    }
-
-    std::size_t contentLength = 0;
-    std::string line;
-    while (std::getline(headerStream, line)) {
-        line = Trim(line);
-        if (line.empty()) {
-            continue;
-        }
-
-        const auto separator = line.find(':');
-        if (separator == std::string::npos) {
-            continue;
-        }
-        std::string key = ToLower(Trim(line.substr(0, separator)));
-        std::string value = Trim(line.substr(separator + 1));
-
-        if (key == "content-length") {
-            const auto [ptr, ec] = std::from_chars(
-                value.data(),
-                value.data() + value.size(),
-                contentLength
-            );
-            if (ec != std::errc() || ptr != value.data() + value.size()) {
-                errorMessage = "Invalid content-length value";
-                return false;
-            }
-        }
-    }
-
-    while (request.body.size() < contentLength) {
-        const ssize_t received = recv(fd, buffer.data(), buffer.size(), 0);
-        if (received == 0) {
-            errorMessage = "Connection closed while reading request body";
-            return false;
-        }
-        if (received < 0) {
-            errorMessage = std::string("recv() failed while reading body: ") + std::strerror(errno);
-            return false;
-        }
-        request.body.append(buffer.data(), static_cast<std::size_t>(received));
-    }
-
-    if (request.body.size() > contentLength) {
-        request.body.resize(contentLength);
-    }
-
-    request.query.clear();
-    const auto queryPos = request.path.find('?');
-    if (queryPos != std::string::npos) {
-        request.query = request.path.substr(queryPos + 1);
-        request.path.resize(queryPos);
-    }
-
-    return true;
-}
 
 [[noreturn]] void ThrowOnError(const std::error_code& error, std::string_view context) {
     std::ostringstream text;
@@ -1297,7 +1217,8 @@ InferenceOutput RunExecutor(
 
 InferenceOutput RunInference(
     const std::vector<float>& pcm,
-    const InferenceOptions& options
+    const InferenceOptions& options,
+    std::uint64_t requestId
 ) {
     if (pcm.empty()) {
         throw std::runtime_error("Audio payload is empty");
@@ -1326,6 +1247,7 @@ InferenceOutput RunInference(
         SdkPtr<nva2f::IBlendshapeExecutorBundle> bundle(bundleRaw);
         SdkPtr<nva2f::IRegressionModel::IGeometryModelInfo> geometryInfo(geometryInfoRaw);
         SdkPtr<nva2f::IRegressionModel::IBlendshapeSolveModelInfo> blendshapeInfo(blendshapeInfoRaw);
+        LogStage(requestId, "executor-created", "mode=regression");
         return RunExecutor(*bundle, geometryInfo->GetNetworkInfo().GetDefaultEmotion(), pcm, options);
     }
 
@@ -1351,6 +1273,7 @@ InferenceOutput RunInference(
     SdkPtr<nva2f::IBlendshapeExecutorBundle> bundle(bundleRaw);
     SdkPtr<nva2f::IDiffusionModel::IGeometryModelInfo> geometryInfo(geometryInfoRaw);
     SdkPtr<nva2f::IDiffusionModel::IBlendshapeSolveModelInfo> blendshapeInfo(blendshapeInfoRaw);
+    LogStage(requestId, "executor-created", "mode=diffusion");
     return RunExecutor(*bundle, geometryInfo->GetNetworkInfo().GetDefaultEmotion(), pcm, options);
 }
 
@@ -1404,7 +1327,8 @@ void RunStreamingRegressionInference(
     int clientFd,
     const std::vector<float>& pcm,
     const InferenceOptions& options,
-    bool& responseStarted
+    bool& responseStarted,
+    std::uint64_t requestId
 ) {
     SdkPtr<nva2f::IRegressionModel::IGeometryModelInfo> geometryInfo(
         nva2f::ReadRegressionModelInfo(options.modelJsonPath.c_str())
@@ -1470,6 +1394,7 @@ void RunStreamingRegressionInference(
     if (!executor) {
         throw std::runtime_error("Failed to create interactive blendshape executor");
     }
+    LogStage(requestId, "executor-created", "mode=streaming-regression");
 
     if (std::abs(options.inputStrength - 1.0f) > 1e-6f) {
         Check(
@@ -1539,13 +1464,25 @@ void RunStreamingRegressionInference(
         BuildBlendshapeNamesFromParameters(blendshapeParams, executor->GetWeightCount());
 
     responseStarted = true;
-    if (!SendNdjsonHeaders(clientFd)
-        || !SendNdjsonRecord(clientFd, BuildStreamingMetadataJson(fps, blendshapeNames))) {
+    if (!SendNdjsonHeaders(clientFd, requestId)
+        || !SendNdjsonRecord(clientFd, BuildStreamingMetadataJson(fps, blendshapeNames), requestId)) {
         return;
     }
 
-    const std::size_t frameCount = executor->GetTotalNbFrames();
-    for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
+        const std::size_t frameCount = executor->GetTotalNbFrames();
+        for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
+            const transport::IoResult peerState = transport::CheckPeerDisconnected(clientFd);
+            if (!peerState.Succeeded()) {
+                if (peerState.status == transport::IoStatus::PeerClosed) {
+                    LogStage(requestId, "client-disconnected");
+                } else {
+                    std::cerr << "request=" << requestId << " stage=peer-check result="
+                              << IoStatusName(peerState.status) << " errno=" << peerState.errorNumber << std::endl;
+                }
+                return;
+            }
+
+        LogStage(requestId, "frame-begin", "index=" + std::to_string(frameIndex));
         collector.Reset();
         Check(executor->ComputeFrame(frameIndex), "Interactive executor ComputeFrame failed");
         if (collector.callbackError) {
@@ -1564,15 +1501,16 @@ void RunStreamingRegressionInference(
         if (!HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Eyes)) {
             frame->eyes.reset();
         }
-        if (!SendNdjsonRecord(clientFd, BuildStreamingFrameJson(frameIndex, frame.value()))) {
+        LogStage(requestId, "frame-end", "index=" + std::to_string(frameIndex));
+        if (!SendNdjsonRecord(clientFd, BuildStreamingFrameJson(frameIndex, frame.value()), requestId)) {
             return;
         }
     }
 
     const std::string complete =
         std::string("{\"type\":\"complete\",\"frame_count\":") + std::to_string(frameCount) + "}";
-    if (SendNdjsonRecord(clientFd, complete)) {
-        (void)FinishNdjsonResponse(clientFd);
+    if (SendNdjsonRecord(clientFd, complete, requestId)) {
+        (void)FinishNdjsonResponse(clientFd, requestId);
     }
 }
 
@@ -1655,14 +1593,14 @@ std::string BuildInferenceJson(const InferenceOutput& result) {
     return json.str();
 }
 
-void HandleRequest(int clientFd, const HttpRequest& request) {
+void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t requestId) {
     if (request.method == "OPTIONS") {
-        SendJsonResponse(clientFd, 200, "OK", "{}");
+        SendJsonResponse(clientFd, 200, "OK", "{}", requestId);
         return;
     }
 
     if (request.method == "GET" && request.path == "/health") {
-        SendJsonResponse(clientFd, 200, "OK", "{\"status\":\"ok\"}");
+        SendJsonResponse(clientFd, 200, "OK", "{\"status\":\"ok\"}", requestId);
         return;
     }
 
@@ -1672,7 +1610,8 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
                 clientFd,
                 400,
                 "Bad Request",
-                "{\"error\":\"Request body is empty\"}"
+                "{\"error\":\"Request body is empty\"}",
+                requestId
             );
             return;
         }
@@ -1681,7 +1620,8 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
                 clientFd,
                 400,
                 "Bad Request",
-                "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}"
+                "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}",
+                requestId
             );
             return;
         }
@@ -1691,7 +1631,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
         if (!BuildInferenceOptionsFromRequest(request, options, optionError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(optionError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
             return;
         }
 
@@ -1700,7 +1640,8 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
                 clientFd,
                 400,
                 "Bad Request",
-                "{\"error\":\"Streaming supports regression mode only\"}"
+                "{\"error\":\"Streaming supports regression mode only\"}",
+                requestId
             );
             return;
         }
@@ -1709,7 +1650,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
             const std::string body =
                 std::string("{\"error\":\"Model config not found: ") +
                 JsonEscape(options.modelJsonPath) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
             return;
         }
 
@@ -1717,7 +1658,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
         if (!ValidateModeForModel(options, modeValidationError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(modeValidationError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
             return;
         }
 
@@ -1726,7 +1667,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
 
         bool responseStarted = false;
         try {
-            RunStreamingRegressionInference(clientFd, pcm, options, responseStarted);
+            RunStreamingRegressionInference(clientFd, pcm, options, responseStarted, requestId);
         } catch (const std::exception& ex) {
             std::cerr << "Streaming inference failed for path='" << request.path
                       << "' query='" << request.query
@@ -1735,7 +1676,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
             if (!responseStarted) {
                 const std::string body =
                     std::string("{\"error\":\"") + JsonEscape(ex.what()) + "\"}";
-                SendJsonResponse(clientFd, 500, "Internal Server Error", body);
+                SendJsonResponse(clientFd, 500, "Internal Server Error", body, requestId);
             }
         }
         return;
@@ -1747,7 +1688,8 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
                 clientFd,
                 400,
                 "Bad Request",
-                "{\"error\":\"Request body is empty\"}"
+                "{\"error\":\"Request body is empty\"}",
+                requestId
             );
             return;
         }
@@ -1756,7 +1698,8 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
                 clientFd,
                 400,
                 "Bad Request",
-                "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}"
+                "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}",
+                requestId
             );
             return;
         }
@@ -1769,7 +1712,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
         if (!BuildInferenceOptionsFromRequest(request, options, optionError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(optionError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
             return;
         }
 
@@ -1777,7 +1720,7 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
             const std::string body =
                 std::string("{\"error\":\"Model config not found: ") +
                 JsonEscape(options.modelJsonPath) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
             return;
         }
 
@@ -1785,19 +1728,19 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
         if (!ValidateModeForModel(options, modeValidationError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(modeValidationError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
             return;
         }
 
         try {
-            const InferenceOutput result = RunInference(pcm, options);
+            const InferenceOutput result = RunInference(pcm, options, requestId);
             if (HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Eyes)
                 && !result.hasEyesRotationFrames) {
                 std::cerr << "Inference warning: execution requested eyes but no eye_rotation_frames were produced. "
                           << "model='" << options.modelJsonPath << "'"
                           << " query='" << request.query << "'" << std::endl;
             }
-            SendJsonResponse(clientFd, 200, "OK", BuildInferenceJson(result));
+            SendJsonResponse(clientFd, 200, "OK", BuildInferenceJson(result), requestId);
         } catch (const std::exception& ex) {
             std::cerr << "Inference failed for path='" << request.path
                       << "' query='" << request.query
@@ -1805,12 +1748,12 @@ void HandleRequest(int clientFd, const HttpRequest& request) {
                       << "': " << ex.what() << std::endl;
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(ex.what()) + "\"}";
-            SendJsonResponse(clientFd, 500, "Internal Server Error", body);
+            SendJsonResponse(clientFd, 500, "Internal Server Error", body, requestId);
         }
         return;
     }
 
-    SendJsonResponse(clientFd, 404, "Not Found", "{\"error\":\"Route not found\"}");
+    SendJsonResponse(clientFd, 404, "Not Found", "{\"error\":\"Route not found\"}", requestId);
 }
 
 } // namespace
@@ -1847,29 +1790,51 @@ int main() {
         std::cout << "Audio2Face API server listening on 0.0.0.0:" << kPort << '\n';
         std::cout << "Default model config: " << defaults.modelJsonPath << std::endl;
 
+        std::uint64_t nextRequestId = 1;
         while (true) {
             sockaddr_in clientAddr{};
             socklen_t clientAddrLen = sizeof(clientAddr);
-            ScopedFd clientFd(accept(serverFd.fd, reinterpret_cast<sockaddr*>(&clientAddr), &clientAddrLen));
-            if (clientFd.fd < 0) {
+            const int acceptedFd = accept(serverFd.fd, reinterpret_cast<sockaddr*>(&clientAddr), &clientAddrLen);
+            if (acceptedFd < 0) {
                 std::cerr << "accept() failed: " << std::strerror(errno) << std::endl;
                 continue;
             }
 
-            int disableNagle = 1;
-            if (setsockopt(clientFd.fd, IPPROTO_TCP, TCP_NODELAY, &disableNagle, sizeof(disableNagle)) < 0) {
-                std::cerr << "setsockopt(TCP_NODELAY) failed: " << std::strerror(errno) << std::endl;
+            const std::uint64_t requestId = nextRequestId++;
+            LogStage(requestId, "accepted");
+            try {
+                ScopedFd clientFd(acceptedFd);
+                int disableNagle = 1;
+                if (setsockopt(clientFd.fd, IPPROTO_TCP, TCP_NODELAY, &disableNagle, sizeof(disableNagle)) < 0) {
+                    std::cerr << "setsockopt(TCP_NODELAY) failed: " << std::strerror(errno) << std::endl;
+                }
+
+                HttpRequest request;
+                std::string error;
+                const transport::IoResult parseResult = transport::ParseHttpRequest(
+                    clientFd.fd, request, error, kRequestIoTimeout, kMaxHeaderBytes
+                );
+                if (!parseResult.Succeeded()) {
+                    std::cerr << "request=" << requestId << " stage=request-read result="
+                              << IoStatusName(parseResult.status) << " errno=" << parseResult.errorNumber
+                              << std::endl;
+                    if (parseResult.status == transport::IoStatus::PeerClosed) {
+                        LogStage(requestId, "client-disconnected");
+                    } else if (parseResult.status == transport::IoStatus::Error
+                               && (parseResult.errorNumber == EPROTO || parseResult.errorNumber == EMSGSIZE)) {
+                        const std::string body = std::string("{\"error\":\"") + JsonEscape(error) + "\"}";
+                        SendJsonResponse(clientFd.fd, 400, "Bad Request", body, requestId);
+                    }
+                } else {
+                    LogStage(requestId, "body-complete", "bytes=" + std::to_string(request.body.size()));
+                    HandleRequest(clientFd.fd, request, requestId);
+                }
+            } catch (...) {
+                LogStage(requestId, "cleanup-complete");
+                throw;
             }
 
-            HttpRequest request;
-            std::string error;
-            if (!ParseHttpRequest(clientFd.fd, request, error)) {
-                const std::string body = std::string("{\"error\":\"") + JsonEscape(error) + "\"}";
-                SendJsonResponse(clientFd.fd, 400, "Bad Request", body);
-                continue;
-            }
-
-            HandleRequest(clientFd.fd, request);
+            LogStage(requestId, "cleanup-complete");
         }
     } catch (const std::exception& ex) {
         std::cerr << "Fatal error: " << ex.what() << std::endl;

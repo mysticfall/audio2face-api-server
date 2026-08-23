@@ -82,6 +82,23 @@ The server includes CORS headers:
 - `Access-Control-Allow-Headers: content-type`
 - `Access-Control-Allow-Methods: POST, GET, OPTIONS`
 
+## Cancellation And Bounded I/O
+
+The server processes accepted connections serially because inference uses one SDK executor at a
+time. Socket reads for the request and socket writes for responses use monotonic deadlines: the
+complete HTTP request must arrive within 30 seconds, and each response write operation has a
+15-second deadline. A timed-out, closed, or errored connection is closed so the accept loop can
+continue to the next client.
+
+For `/blendshapes/stream`, the server checks whether the peer has disconnected immediately before
+starting every `ComputeFrame` call. If the peer has gone away, it stops streaming and releases the
+executor resources without computing another frame. An SDK call already running inside
+`ComputeFrame` cannot be pre-empted; the disconnect check only prevents the next call.
+
+Request-stage diagnostics use a request ID. Normal requests report acceptance, completed-body,
+executor creation, and cleanup stages. Streaming requests additionally report each frame boundary.
+Each send records its begin stage; failed sends also record their end stage and transport errno.
+
 ## Build Docker Image
 
 From repository root:

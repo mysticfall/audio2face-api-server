@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.24)
 
 project(audio2face-api-server LANGUAGES CXX)
 
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -17,6 +19,7 @@ set(
 
 add_executable(audio2face-api-server
     src/main.cpp
+    src/transport.cpp
 )
 
 target_include_directories(audio2face-api-server SYSTEM PRIVATE
@@ -41,3 +44,20 @@ set_target_properties(audio2face-api-server PROPERTIES
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN"
 )
+
+if(BUILD_TESTING)
+    add_executable(audio2face-transport-tests
+        src/transport.cpp
+        tests/transport_tests.cpp
+    )
+
+    target_include_directories(audio2face-transport-tests PRIVATE src)
+
+    target_compile_options(audio2face-transport-tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+
+    add_test(NAME audio2face-transport-tests COMMAND audio2face-transport-tests)
+endif()
