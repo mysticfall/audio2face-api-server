@@ -18,6 +18,7 @@ set(
 )
 
 add_executable(audio2face-api-server
+    src/diagnostics.cpp
     src/main.cpp
     src/transport.cpp
 )
@@ -60,4 +61,19 @@ if(BUILD_TESTING)
     )
 
     add_test(NAME audio2face-transport-tests COMMAND audio2face-transport-tests)
+
+    add_executable(audio2face-diagnostics-tests
+        src/diagnostics.cpp
+        tests/diagnostics_tests.cpp
+    )
+
+    target_include_directories(audio2face-diagnostics-tests PRIVATE src)
+
+    target_compile_options(audio2face-diagnostics-tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+
+    add_test(NAME audio2face-diagnostics-tests COMMAND audio2face-diagnostics-tests)
 endif()

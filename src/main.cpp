@@ -1,6 +1,7 @@
 #include "audio2face/audio2face.h"
 #include "audio2x/cuda_stream.h"
 #include "audio2x/cuda_utils.h"
+#include "diagnostics.h"
 #include "transport.h"
 
 #include <arpa/inet.h>
@@ -840,25 +841,22 @@ std::string_view IoStatusName(transport::IoStatus status) {
     return "unknown";
 }
 
-void LogStage(std::uint64_t requestId, std::string_view stage, std::string_view detail = {}) {
-    std::cout << "request=" << requestId << " stage=" << stage;
-    if (!detail.empty()) {
-        std::cout << " " << detail;
-    }
-    std::cout << std::endl;
-}
-
-bool SendAll(int fd, std::string_view data, std::uint64_t requestId) {
-    LogStage(requestId, "send-begin", "bytes=" + std::to_string(data.size()));
+bool SendAll(
+    int fd,
+    std::string_view data,
+    diagnostics::Lifecycle& lifecycle,
+    std::string_view phase
+) {
     const transport::IoResult result = transport::SendAll(fd, data, kResponseIoTimeout);
     if (result.Succeeded()) {
         return true;
     }
 
-    std::cerr << "request=" << requestId << " stage=send-end result=" << IoStatusName(result.status)
-              << " errno=" << result.errorNumber << std::endl;
+    lifecycle.Failure("send-end", phase, IoStatusName(result.status), result.errorNumber);
     if (result.status == transport::IoStatus::PeerClosed) {
-        LogStage(requestId, "client-disconnected");
+        lifecycle.ClientDisconnected(phase, result.errorNumber);
+    } else {
+        lifecycle.Terminal("send-failed");
     }
     return false;
 }
@@ -868,7 +866,7 @@ void SendJsonResponse(
     int statusCode,
     std::string_view statusText,
     const std::string& body,
-    std::uint64_t requestId
+    diagnostics::Lifecycle& lifecycle
 ) {
     std::ostringstream response;
     response << "HTTP/1.1 " << statusCode << " " << statusText << "\r\n";
@@ -881,10 +879,10 @@ void SendJsonResponse(
     response << "\r\n";
     response << body;
     const std::string text = response.str();
-    (void)SendAll(fd, text, requestId);
+    (void)SendAll(fd, text, lifecycle, "json-response");
 }
 
-bool SendNdjsonHeaders(int fd, std::uint64_t requestId) {
+bool SendNdjsonHeaders(int fd, diagnostics::Lifecycle& lifecycle) {
     static constexpr std::string_view kHeaders =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/x-ndjson\r\n"
@@ -894,18 +892,18 @@ bool SendNdjsonHeaders(int fd, std::uint64_t requestId) {
         "Access-Control-Allow-Headers: content-type\r\n"
         "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n"
         "\r\n";
-    return SendAll(fd, kHeaders, requestId);
+    return SendAll(fd, kHeaders, lifecycle, "ndjson-headers");
 }
 
-bool SendNdjsonRecord(int fd, const std::string& record, std::uint64_t requestId) {
+bool SendNdjsonRecord(int fd, const std::string& record, diagnostics::Lifecycle& lifecycle, std::string_view phase) {
     std::ostringstream chunk;
     chunk << std::hex << record.size() + 1 << "\r\n";
     chunk << record << '\n' << "\r\n";
-    return SendAll(fd, chunk.str(), requestId);
+    return SendAll(fd, chunk.str(), lifecycle, phase);
 }
 
-bool FinishNdjsonResponse(int fd, std::uint64_t requestId) {
-    return SendAll(fd, "0\r\n\r\n", requestId);
+bool FinishNdjsonResponse(int fd, diagnostics::Lifecycle& lifecycle) {
+    return SendAll(fd, "0\r\n\r\n", lifecycle, "ndjson-complete");
 }
 
 
@@ -1218,7 +1216,7 @@ InferenceOutput RunExecutor(
 InferenceOutput RunInference(
     const std::vector<float>& pcm,
     const InferenceOptions& options,
-    std::uint64_t requestId
+    diagnostics::Lifecycle& lifecycle
 ) {
     if (pcm.empty()) {
         throw std::runtime_error("Audio payload is empty");
@@ -1247,7 +1245,7 @@ InferenceOutput RunInference(
         SdkPtr<nva2f::IBlendshapeExecutorBundle> bundle(bundleRaw);
         SdkPtr<nva2f::IRegressionModel::IGeometryModelInfo> geometryInfo(geometryInfoRaw);
         SdkPtr<nva2f::IRegressionModel::IBlendshapeSolveModelInfo> blendshapeInfo(blendshapeInfoRaw);
-        LogStage(requestId, "executor-created", "mode=regression");
+        lifecycle.Stage("executor-created", "mode=regression");
         return RunExecutor(*bundle, geometryInfo->GetNetworkInfo().GetDefaultEmotion(), pcm, options);
     }
 
@@ -1273,7 +1271,7 @@ InferenceOutput RunInference(
     SdkPtr<nva2f::IBlendshapeExecutorBundle> bundle(bundleRaw);
     SdkPtr<nva2f::IDiffusionModel::IGeometryModelInfo> geometryInfo(geometryInfoRaw);
     SdkPtr<nva2f::IDiffusionModel::IBlendshapeSolveModelInfo> blendshapeInfo(blendshapeInfoRaw);
-    LogStage(requestId, "executor-created", "mode=diffusion");
+    lifecycle.Stage("executor-created", "mode=diffusion");
     return RunExecutor(*bundle, geometryInfo->GetNetworkInfo().GetDefaultEmotion(), pcm, options);
 }
 
@@ -1328,7 +1326,7 @@ void RunStreamingRegressionInference(
     const std::vector<float>& pcm,
     const InferenceOptions& options,
     bool& responseStarted,
-    std::uint64_t requestId
+    diagnostics::Lifecycle& lifecycle
 ) {
     SdkPtr<nva2f::IRegressionModel::IGeometryModelInfo> geometryInfo(
         nva2f::ReadRegressionModelInfo(options.modelJsonPath.c_str())
@@ -1394,7 +1392,7 @@ void RunStreamingRegressionInference(
     if (!executor) {
         throw std::runtime_error("Failed to create interactive blendshape executor");
     }
-    LogStage(requestId, "executor-created", "mode=streaming-regression");
+    lifecycle.Stage("executor-created", "mode=streaming-regression");
 
     if (std::abs(options.inputStrength - 1.0f) > 1e-6f) {
         Check(
@@ -1464,25 +1462,25 @@ void RunStreamingRegressionInference(
         BuildBlendshapeNamesFromParameters(blendshapeParams, executor->GetWeightCount());
 
     responseStarted = true;
-    if (!SendNdjsonHeaders(clientFd, requestId)
-        || !SendNdjsonRecord(clientFd, BuildStreamingMetadataJson(fps, blendshapeNames), requestId)) {
+    if (!SendNdjsonHeaders(clientFd, lifecycle)
+        || !SendNdjsonRecord(clientFd, BuildStreamingMetadataJson(fps, blendshapeNames), lifecycle, "ndjson-metadata")) {
         return;
     }
 
-        const std::size_t frameCount = executor->GetTotalNbFrames();
-        for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
-            const transport::IoResult peerState = transport::CheckPeerDisconnected(clientFd);
-            if (!peerState.Succeeded()) {
-                if (peerState.status == transport::IoStatus::PeerClosed) {
-                    LogStage(requestId, "client-disconnected");
-                } else {
-                    std::cerr << "request=" << requestId << " stage=peer-check result="
-                              << IoStatusName(peerState.status) << " errno=" << peerState.errorNumber << std::endl;
-                }
-                return;
+    const std::size_t frameCount = executor->GetTotalNbFrames();
+    lifecycle.StreamReady(frameCount, fps);
+    for (std::size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex) {
+        const transport::IoResult peerState = transport::CheckPeerDisconnected(clientFd);
+        if (!peerState.Succeeded()) {
+            if (peerState.status == transport::IoStatus::PeerClosed) {
+                lifecycle.ClientDisconnected("peer-check", peerState.errorNumber);
+            } else {
+                lifecycle.Failure("peer-check", "peer-check", IoStatusName(peerState.status), peerState.errorNumber);
+                lifecycle.Terminal("peer-check-failed");
             }
+            return;
+        }
 
-        LogStage(requestId, "frame-begin", "index=" + std::to_string(frameIndex));
         collector.Reset();
         Check(executor->ComputeFrame(frameIndex), "Interactive executor ComputeFrame failed");
         if (collector.callbackError) {
@@ -1501,16 +1499,19 @@ void RunStreamingRegressionInference(
         if (!HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Eyes)) {
             frame->eyes.reset();
         }
-        LogStage(requestId, "frame-end", "index=" + std::to_string(frameIndex));
-        if (!SendNdjsonRecord(clientFd, BuildStreamingFrameJson(frameIndex, frame.value()), requestId)) {
+        lifecycle.FrameReady(frameIndex);
+        if (!SendNdjsonRecord(
+                clientFd, BuildStreamingFrameJson(frameIndex, frame.value()), lifecycle, "ndjson-frame"
+            )) {
             return;
         }
+        lifecycle.FrameSent(frameIndex);
     }
 
     const std::string complete =
         std::string("{\"type\":\"complete\",\"frame_count\":") + std::to_string(frameCount) + "}";
-    if (SendNdjsonRecord(clientFd, complete, requestId)) {
-        (void)FinishNdjsonResponse(clientFd, requestId);
+    if (SendNdjsonRecord(clientFd, complete, lifecycle, "ndjson-complete")) {
+        (void)FinishNdjsonResponse(clientFd, lifecycle);
     }
 }
 
@@ -1593,14 +1594,14 @@ std::string BuildInferenceJson(const InferenceOutput& result) {
     return json.str();
 }
 
-void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t requestId) {
+void HandleRequest(int clientFd, const HttpRequest& request, diagnostics::Lifecycle& lifecycle) {
     if (request.method == "OPTIONS") {
-        SendJsonResponse(clientFd, 200, "OK", "{}", requestId);
+        SendJsonResponse(clientFd, 200, "OK", "{}", lifecycle);
         return;
     }
 
     if (request.method == "GET" && request.path == "/health") {
-        SendJsonResponse(clientFd, 200, "OK", "{\"status\":\"ok\"}", requestId);
+        SendJsonResponse(clientFd, 200, "OK", "{\"status\":\"ok\"}", lifecycle);
         return;
     }
 
@@ -1611,7 +1612,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
                 400,
                 "Bad Request",
                 "{\"error\":\"Request body is empty\"}",
-                requestId
+                lifecycle
             );
             return;
         }
@@ -1621,7 +1622,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
                 400,
                 "Bad Request",
                 "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}",
-                requestId
+                lifecycle
             );
             return;
         }
@@ -1631,7 +1632,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
         if (!BuildInferenceOptionsFromRequest(request, options, optionError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(optionError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, lifecycle);
             return;
         }
 
@@ -1641,7 +1642,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
                 400,
                 "Bad Request",
                 "{\"error\":\"Streaming supports regression mode only\"}",
-                requestId
+                lifecycle
             );
             return;
         }
@@ -1650,7 +1651,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
             const std::string body =
                 std::string("{\"error\":\"Model config not found: ") +
                 JsonEscape(options.modelJsonPath) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, lifecycle);
             return;
         }
 
@@ -1658,7 +1659,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
         if (!ValidateModeForModel(options, modeValidationError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(modeValidationError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, lifecycle);
             return;
         }
 
@@ -1667,16 +1668,15 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
 
         bool responseStarted = false;
         try {
-            RunStreamingRegressionInference(clientFd, pcm, options, responseStarted, requestId);
+            lifecycle.Stage("inference-start", "route=stream");
+            RunStreamingRegressionInference(clientFd, pcm, options, responseStarted, lifecycle);
         } catch (const std::exception& ex) {
-            std::cerr << "Streaming inference failed for path='" << request.path
-                      << "' query='" << request.query
-                      << "' model='" << options.modelJsonPath
-                      << "': " << ex.what() << std::endl;
+            lifecycle.Failure("inference-failed", "streaming", "exception", 0);
+            lifecycle.Terminal("inference-failed");
             if (!responseStarted) {
                 const std::string body =
                     std::string("{\"error\":\"") + JsonEscape(ex.what()) + "\"}";
-                SendJsonResponse(clientFd, 500, "Internal Server Error", body, requestId);
+                SendJsonResponse(clientFd, 500, "Internal Server Error", body, lifecycle);
             }
         }
         return;
@@ -1689,7 +1689,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
                 400,
                 "Bad Request",
                 "{\"error\":\"Request body is empty\"}",
-                requestId
+                lifecycle
             );
             return;
         }
@@ -1699,7 +1699,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
                 400,
                 "Bad Request",
                 "{\"error\":\"Body size must be divisible by 4 bytes (float32 PCM)\"}",
-                requestId
+                lifecycle
             );
             return;
         }
@@ -1712,7 +1712,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
         if (!BuildInferenceOptionsFromRequest(request, options, optionError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(optionError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, lifecycle);
             return;
         }
 
@@ -1720,7 +1720,7 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
             const std::string body =
                 std::string("{\"error\":\"Model config not found: ") +
                 JsonEscape(options.modelJsonPath) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, lifecycle);
             return;
         }
 
@@ -1728,32 +1728,29 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
         if (!ValidateModeForModel(options, modeValidationError)) {
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(modeValidationError) + "\"}";
-            SendJsonResponse(clientFd, 400, "Bad Request", body, requestId);
+            SendJsonResponse(clientFd, 400, "Bad Request", body, lifecycle);
             return;
         }
 
         try {
-            const InferenceOutput result = RunInference(pcm, options, requestId);
+            lifecycle.Stage("inference-start", "route=batch");
+            const InferenceOutput result = RunInference(pcm, options, lifecycle);
             if (HasExecutionFlag(options.executionOption, nva2f::IGeometryExecutor::ExecutionOption::Eyes)
                 && !result.hasEyesRotationFrames) {
-                std::cerr << "Inference warning: execution requested eyes but no eye_rotation_frames were produced. "
-                          << "model='" << options.modelJsonPath << "'"
-                          << " query='" << request.query << "'" << std::endl;
+                lifecycle.Stage("inference-warning", "phase=eyes-output");
             }
-            SendJsonResponse(clientFd, 200, "OK", BuildInferenceJson(result), requestId);
+            SendJsonResponse(clientFd, 200, "OK", BuildInferenceJson(result), lifecycle);
         } catch (const std::exception& ex) {
-            std::cerr << "Inference failed for path='" << request.path
-                      << "' query='" << request.query
-                      << "' model='" << options.modelJsonPath
-                      << "': " << ex.what() << std::endl;
+            lifecycle.Failure("inference-failed", "batch", "exception", 0);
+            lifecycle.Terminal("inference-failed");
             const std::string body =
                 std::string("{\"error\":\"") + JsonEscape(ex.what()) + "\"}";
-            SendJsonResponse(clientFd, 500, "Internal Server Error", body, requestId);
+            SendJsonResponse(clientFd, 500, "Internal Server Error", body, lifecycle);
         }
         return;
     }
 
-    SendJsonResponse(clientFd, 404, "Not Found", "{\"error\":\"Route not found\"}", requestId);
+    SendJsonResponse(clientFd, 404, "Not Found", "{\"error\":\"Route not found\"}", lifecycle);
 }
 
 } // namespace
@@ -1761,6 +1758,17 @@ void HandleRequest(int clientFd, const HttpRequest& request, std::uint64_t reque
 int main() {
     try {
         const InferenceOptions defaults = BuildDefaultInferenceOptions();
+        (void)defaults;
+        const diagnostics::Config diagnosticsConfig = diagnostics::LoadConfig(
+            [](std::string_view name) -> std::optional<std::string> {
+                const char* value = std::getenv(std::string(name).c_str());
+                if (value == nullptr) {
+                    return std::nullopt;
+                }
+                return value;
+            },
+            [](std::string_view record) { std::cout << record << std::endl; }
+        );
 
         Check(nva2x::SetCudaDeviceIfNeeded(0), "Failed to set CUDA device 0");
 
@@ -1788,7 +1796,7 @@ int main() {
         }
 
         std::cout << "Audio2Face API server listening on 0.0.0.0:" << kPort << '\n';
-        std::cout << "Default model config: " << defaults.modelJsonPath << std::endl;
+        std::cout << "Default model configuration loaded." << std::endl;
 
         std::uint64_t nextRequestId = 1;
         while (true) {
@@ -1801,12 +1809,17 @@ int main() {
             }
 
             const std::uint64_t requestId = nextRequestId++;
-            LogStage(requestId, "accepted");
+            diagnostics::Lifecycle lifecycle(
+                requestId,
+                diagnosticsConfig,
+                [](std::string_view record) { std::cout << record << std::endl; }
+            );
+            lifecycle.Stage("accepted");
             try {
                 ScopedFd clientFd(acceptedFd);
                 int disableNagle = 1;
                 if (setsockopt(clientFd.fd, IPPROTO_TCP, TCP_NODELAY, &disableNagle, sizeof(disableNagle)) < 0) {
-                    std::cerr << "setsockopt(TCP_NODELAY) failed: " << std::strerror(errno) << std::endl;
+                    lifecycle.Failure("tcp-nodelay", "connection-setup", "error", errno);
                 }
 
                 HttpRequest request;
@@ -1815,26 +1828,32 @@ int main() {
                     clientFd.fd, request, error, kRequestIoTimeout, kMaxHeaderBytes
                 );
                 if (!parseResult.Succeeded()) {
-                    std::cerr << "request=" << requestId << " stage=request-read result="
-                              << IoStatusName(parseResult.status) << " errno=" << parseResult.errorNumber
-                              << std::endl;
+                    lifecycle.Failure(
+                        "request-read", "request-read", IoStatusName(parseResult.status), parseResult.errorNumber
+                    );
                     if (parseResult.status == transport::IoStatus::PeerClosed) {
-                        LogStage(requestId, "client-disconnected");
+                        lifecycle.ClientDisconnected("request-read", parseResult.errorNumber);
                     } else if (parseResult.status == transport::IoStatus::Error
                                && (parseResult.errorNumber == EPROTO || parseResult.errorNumber == EMSGSIZE)) {
                         const std::string body = std::string("{\"error\":\"") + JsonEscape(error) + "\"}";
-                        SendJsonResponse(clientFd.fd, 400, "Bad Request", body, requestId);
+                        lifecycle.Terminal("request-read-failed");
+                        SendJsonResponse(clientFd.fd, 400, "Bad Request", body, lifecycle);
+                    } else {
+                        lifecycle.Terminal("request-read-failed");
                     }
                 } else {
-                    LogStage(requestId, "body-complete", "bytes=" + std::to_string(request.body.size()));
-                    HandleRequest(clientFd.fd, request, requestId);
+                    lifecycle.SetClientStreamId(request.clientStreamId);
+                    lifecycle.Stage("body-complete", "route=" + request.path);
+                    HandleRequest(clientFd.fd, request, lifecycle);
                 }
             } catch (...) {
-                LogStage(requestId, "cleanup-complete");
+                lifecycle.Terminal("unhandled-exception");
+                lifecycle.Stage("cleanup-complete");
                 throw;
             }
 
-            LogStage(requestId, "cleanup-complete");
+            lifecycle.Terminal("completed");
+            lifecycle.Stage("cleanup-complete");
         }
     } catch (const std::exception& ex) {
         std::cerr << "Fatal error: " << ex.what() << std::endl;

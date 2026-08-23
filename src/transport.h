@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,7 @@ struct HttpRequest {
     std::string path;
     std::string query;
     std::string body;
+    std::optional<std::string> clientStreamId;
 };
 
 enum class IoStatus {

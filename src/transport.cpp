@@ -203,6 +203,7 @@ IoResult ParseHttpRequest(
     }
 
     std::size_t contentLength = 0;
+    request.clientStreamId.reset();
     std::string line;
     while (std::getline(headerStream, line)) {
         line = Trim(line);
@@ -224,6 +225,8 @@ IoResult ParseHttpRequest(
                 errorMessage = "Invalid content-length value";
                 return {IoStatus::Error, EPROTO};
             }
+        } else if (key == "x-client-stream-id") {
+            request.clientStreamId = value;
         }
     }
 

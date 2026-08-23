@@ -13,7 +13,9 @@ Base URL (default): `http://localhost:8765`
   - Request body must be raw PCM bytes, not JSON and not a WAV container.
   - Format: `float32`, mono, `16 kHz`, little-endian.
   - `Content-Length` must be divisible by 4.
-  - Recommended header: `Content-Type: application/octet-stream`
+   - Recommended header: `Content-Type: application/octet-stream`
+   - Optional diagnostic correlation header: `X-Client-Stream-Id`. The server treats this value as opaque
+     and includes it only in request lifecycle logs.
   - Optional query parameters for per-request runtime control:
     - `model`: model id under `A2F_MODELS_ROOT` (for example `mark`, `claire`, `james`, `v3`)
     - `mode`: `regression` (default) or `diffusion`
@@ -95,9 +97,25 @@ starting every `ComputeFrame` call. If the peer has gone away, it stops streamin
 executor resources without computing another frame. An SDK call already running inside
 `ComputeFrame` cannot be pre-empted; the disconnect check only prevents the next call.
 
-Request-stage diagnostics use a request ID. Normal requests report acceptance, completed-body,
-executor creation, and cleanup stages. Streaming requests additionally report each frame boundary.
-Each send records its begin stage; failed sends also record their end stage and transport errno.
+## Diagnostics
+
+Request lifecycle diagnostics are written to standard output with stable `request=<id> stage=<stage>`
+records and request-relative monotonic elapsed durations. Normal traffic is bounded: accepted requests,
+body completion, inference start, executor creation, stream readiness, first-frame readiness/sending,
+periodic progress, one terminal outcome, and cleanup are recorded. Per-frame successful-send logs are
+opt-in through `A2F_LOG_PER_FRAME`; bounded successful `first-frame-sent` and periodic `progress`
+milestone logs remain enabled by default. Transport failures and disconnects always include their phase
+and errno.
+
+`X-Client-Stream-Id` is an optional opaque request header for correlating lifecycle records. Its absence
+does not change request handling. Diagnostics never include request bodies, query strings, or model details.
+
+Configure diagnostics only through environment variables:
+
+- `A2F_LOG_PROGRESS_EVERY_FRAMES`: successful streaming-frame interval for progress records. Default: `60`.
+  Invalid or zero values fall back to `60` and emit a configuration diagnostic.
+- `A2F_LOG_PER_FRAME`: set to `true`, `1`, `yes`, or `on` to log every frame-ready boundary and successful
+  frame send. Default: `false`.
 
 ## Build Docker Image
 

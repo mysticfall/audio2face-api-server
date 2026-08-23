@@ -147,6 +147,31 @@ bool TestCompletedHeaderLimit() {
         && Expect(error == "Request headers are too large", "header limit is reported");
 }
 
+bool TestClientStreamIdHeader() {
+    SocketPair sockets;
+    if (!sockets.Open()) {
+        return false;
+    }
+
+    constexpr std::string_view kRequest =
+        "GET /health HTTP/1.1\r\nX-Client-Stream-Id: session-42\r\nContent-Length: 0\r\n\r\n";
+    if (!Expect(
+            send(sockets.fds[1], kRequest.data(), kRequest.size(), 0) == static_cast<ssize_t>(kRequest.size()),
+            "request with client stream id is sent"
+        )) {
+        return false;
+    }
+
+    transport::HttpRequest parsed;
+    std::string error;
+    const transport::IoResult result = transport::ParseHttpRequest(
+        sockets.fds[0], parsed, error, std::chrono::milliseconds(50), 64 * 1024
+    );
+    return Expect(result.status == transport::IoStatus::Ok, "request with client stream id parses")
+        && Expect(parsed.clientStreamId.has_value(), "client stream id is retained")
+        && Expect(parsed.clientStreamId.value() == "session-42", "client stream id remains opaque");
+}
+
 } // namespace
 
 int main() {
@@ -157,5 +182,6 @@ int main() {
     passed = TestBufferedPeerDisconnect() && passed;
     passed = TestIncompleteSlowBodyDeadline() && passed;
     passed = TestCompletedHeaderLimit() && passed;
+    passed = TestClientStreamIdHeader() && passed;
     return passed ? 0 : 1;
 }
