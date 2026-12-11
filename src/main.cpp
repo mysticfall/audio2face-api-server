@@ -1370,7 +1370,9 @@ void RunStreamingRegressionInference(
         options.frameRateDenominator
     );
     SdkPtr<nva2f::IGeometryInteractiveExecutor> geometryExecutor(
-        nva2f::CreateRegressionGeometryInteractiveExecutor(geometryParams, regressionParams, 0)
+        // Batch 1 matches the single track. Batch 0 would size the execution
+        // buffers for the engine's maximum batch instead.
+        nva2f::CreateRegressionGeometryInteractiveExecutor(geometryParams, regressionParams, 1)
     );
     if (!geometryExecutor) {
         throw std::runtime_error("Failed to create regression interactive geometry executor");

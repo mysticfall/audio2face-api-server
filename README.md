@@ -188,6 +188,22 @@ docker run --rm --gpus all -p 8765:8765 \
   audio2face-api
 ```
 
+### TensorRT Engine Batch Size
+
+Engines are built with a maximum batch size of 1 by default. The NVIDIA model defaults (`MAX_BATCH_SIZE` 128 for the
+regression models, 8 for `v3`) make TensorRT reserve an execution context sized for the full batch on every request.
+For `mark` that is about 850 MiB of context memory, against under 10 MiB at batch 1, and the server's request peak
+drops from about 1.5 GiB to about 0.55 GiB. The server runs one audio track per executor, so a larger batch brings no
+speed benefit.
+
+Set `A2F_TRT_MAX_BATCH_SIZE` to build larger engines, for example for multi-track batching. `OPT_BATCH_SIZE` is
+clamped so it never exceeds the maximum, and only the batch variables that a model's `trt_info.json` declares are
+overridden.
+
+Each engine's batch size is recorded in `network.trt.max-batch` next to `network.trt`. At startup the container
+rebuilds an engine when that marker is missing or does not match `A2F_TRT_MAX_BATCH_SIZE`, so engines in an existing
+volume that were built before this setting are replaced automatically.
+
 ## Quick Test
 
 ```bash
